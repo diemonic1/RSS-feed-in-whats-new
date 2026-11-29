@@ -1,13 +1,6 @@
-import { callable } from '@steambrew/webkit';
-
-const receiveFrontendMethod = callable<[{ message: string; status: boolean; count: number }], boolean>('Backend.receive_frontend_message');
-
-export default async function WebkitMain() {
-	const success = await receiveFrontendMethod({
-		message: 'Hello World From Frontend!',
-		status: true,
-		count: 69,
-	});
-
-	console.log('Result from receive_frontend_message:', success);
-}
+// The plugin works only inside the Steam client UI (see frontend/), so the
+// webkit (store / community pages) entry point intentionally does nothing.
+// It used to call `Backend.receive_frontend_message`, a leftover from the
+// plugin template that the Lua backend does not define, so every store page
+// produced a failed IPC call.
+export default async function WebkitMain() {}
