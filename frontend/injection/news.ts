@@ -5,7 +5,7 @@ import { Localize } from '../services/localization';
 import { getSettings, PluginSettings, reloadSettings } from '../services/settings';
 import { RenderTitleHtml } from '../services/text';
 import { StartAutoScroll } from './autoscroll';
-import { FindNewsList, FindWideRightPanel, GetPopupDocument, IsRendered, MAIN_WINDOW_NAME, SteamPopup, WaitForElement } from './dom';
+import { FindNewsList, GetPopupDocument, IsRendered, MAIN_WINDOW_NAME, SteamPopup, WaitForElement } from './dom';
 import { UPDATE_ICON_PATH, UPDATE_ICON_VIEWBOX } from './icons';
 
 const TITLE_MAX_LINES = 4;
@@ -96,80 +96,103 @@ function FitTextElement(el: HTMLElement, maxLines: number) {
 }
 
 // ===== Update button =====
-// The header icon the button is cloned from and placed next to: the first
-// visible Steam svg of the panel - never one of ours, never one inside a news
-// card (cards get re-rendered and are used as clone templates).
-function GetAnchorRejection(svg: SVGElement): string | null {
+// The button lives right after the gear icon in the "What's New" header.
+// It used to be placed after "the first visible svg of the library panel":
+// whenever the gear was not rendered yet, that picked another icon - e.g. the
+// "+" of "Add new section" - and the button ended up there (cloned together
+// with that button's caption), while the check still considered it in place.
+// Now both the placement and the check are tied to the gear itself.
+const UPDATES_CONTAINER_SELECTOR = '[class*="UpdatesContainer"]';
+
+// The "What's New" section on screen: Steam can keep hidden copies of the
+// library (e.g. after a game page), so only a rendered one that actually
+// holds the news list counts.
+function FindUpdatesContainer(doc: Document): HTMLElement | null {
+	const containers = Array.from(doc.querySelectorAll<HTMLElement>(UPDATES_CONTAINER_SELECTOR));
+	return containers.find((container) => IsRendered(container) && container.querySelector('[role="list"]') != null) ?? null;
+}
+
+function GetAnchorRejection(svg: SVGElement, list: Element): string | null {
 	if (svg.closest(`[${RSS_MARKER_ATTR}]`) != null) return 'inside a plugin element';
-	if (svg.closest('[role="list"]') != null) return 'inside the news list';
-	if (!IsRendered(svg)) return 'not rendered';
+	if (list.contains(svg)) return 'inside the news list';
+	if (!(svg.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING)) return 'after the news list (not in the header)';
 	return null;
 }
 
-function FindButtonAnchor(panel: HTMLElement): SVGElement | null {
-	const svgs = Array.from(panel.querySelectorAll<SVGElement>('svg'));
-	const anchor = svgs.find((svg) => GetAnchorRejection(svg) == null) ?? null;
+// The gear: the first Steam svg of the section header, i.e. inside the
+// section but before the news list.
+function FindButtonAnchor(container: HTMLElement): SVGElement | null {
+	const list = container.querySelector('[role="list"]');
+	if (!list) return null;
 
-	Debug('button', () => {
-		const lines = svgs.map((svg, i) => `  svg[${i}] ${GetAnchorRejection(svg) ?? 'OK'} :: ${DescribePath(svg, 3)}`);
-		return `anchor search in panel: ${svgs.length} svg(s), chosen=${anchor ? svgs.indexOf(anchor) : 'none'}\n${lines.join('\n')}`;
+	const svgs = Array.from(container.querySelectorAll<SVGElement>('svg'));
+	const anchor = svgs.find((svg) => GetAnchorRejection(svg, list) == null) ?? null;
+
+	DebugOnChange('button', 'anchor-search', () => {
+		const lines = svgs.map((svg, i) => `  svg[${i}] ${GetAnchorRejection(svg, list) ?? 'OK'} :: ${DescribePath(svg, 3)}`);
+		return `anchor search: ${svgs.length} svg(s), chosen=${anchor ? svgs.indexOf(anchor) : 'none'}\n${lines.join('\n')}`;
 	});
 
 	return anchor;
 }
 
-// The button is in place only when there is exactly one, it sits in the
-// visible panel and outside the news list. A button left in a hidden copy of
-// the library (after opening a game page) or swallowed by a news card used
-// to count as "present" and blocked the respawn. Returns why it is not in
-// place, or null when it is.
-function GetButtonProblem(doc: Document, panel: HTMLElement | null): string | null {
-	if (!panel) return 'no visible WideRightPanel';
-
+// Exactly one button, placed immediately after the gear's wrapper. Anything
+// else (no button, duplicates, a button anywhere else) means "not in place".
+function GetButtonProblem(doc: Document, anchor: SVGElement): string | null {
 	const buttons = doc.querySelectorAll(UPDATE_BUTTON_SELECTOR);
 	if (buttons.length === 0) return 'no button in the document';
 	if (buttons.length > 1) return `${buttons.length} buttons in the document`;
 
-	const button = buttons[0];
-	if (!panel.contains(button)) return 'the button is outside the visible panel';
-	if (button.closest('[role="list"]') != null) return 'the button is inside the news list';
+	if (buttons[0].previousElementSibling !== anchor.parentElement) return 'the button is not next to the gear';
 
 	return null;
 }
 
-function EnsureUpdateButton(doc: Document, panel: HTMLElement | null, source: string) {
-	const problem = GetButtonProblem(doc, panel);
+function EnsureUpdateButton(doc: Document, source: string) {
+	const container = FindUpdatesContainer(doc);
+	const anchor = container ? FindButtonAnchor(container) : null;
 
-	DebugOnChange('button', 'button-problem', () => `button state (${source}): ${problem ?? 'OK - in place'}`);
+	if (!container || !anchor) {
+		// Nothing to anchor to yet; a later check retries. Buttons outside
+		// any What's New section are misplaced for sure - drop them.
+		doc.querySelectorAll(UPDATE_BUTTON_SELECTOR).forEach((el) => {
+			if (el.closest(UPDATES_CONTAINER_SELECTOR) == null) {
+				Debug('button', () => `removing button outside the What's New section: ${DescribePath(el)}`);
+				el.remove();
+			}
+		});
 
-	if (!panel || problem == null) return;
+		DebugOnChange('button', 'button-problem', () => `button state (${source}): ${container ? 'gear icon not found yet' : "no visible What's New section"}`);
+		return;
+	}
 
-	// Spawn first, then drop the stale copies, so a failed spawn (no anchor
-	// yet) never leaves the user with fewer buttons than before.
+	const problem = GetButtonProblem(doc, anchor);
+
+	DebugOnChange('button', 'button-problem', () => `button state (${source}): ${problem ?? 'OK - next to the gear'}`);
+
+	if (problem == null) return;
+
 	const stale = Array.from(doc.querySelectorAll(UPDATE_BUTTON_SELECTOR));
 
 	Debug('button', () => `respawning (${source}) because: ${problem}; stale buttons: ${stale.length}`);
 
-	if (SpawnUpdateNewsButton(panel)) {
-		stale.forEach((el) => {
-			Debug('button', () => `removing stale button: ${DescribePath(el)}`);
-			el.remove();
-		});
-	} else {
-		DebugOnChange('button', 'button-spawn-failed', () => `spawn failed (${source}), stale buttons kept: ${stale.length}`);
-	}
+	stale.forEach((el) => {
+		Debug('button', () => `removing stale button: ${DescribePath(el)}`);
+		el.remove();
+	});
+
+	SpawnUpdateNewsButton(anchor);
 }
 
-function SpawnUpdateNewsButton(panel: HTMLElement): boolean {
-	const svgOriginal = FindButtonAnchor(panel);
-	const parent = svgOriginal?.parentElement;
+function SpawnUpdateNewsButton(svgOriginal: SVGElement): boolean {
+	const parent = svgOriginal.parentElement;
 
-	if (!svgOriginal || !parent) {
-		Debug('button', () => `no anchor svg found in panel ${DescribeElement(panel)}`);
+	if (!parent) {
+		Debug('button', 'gear icon has no parent element');
 		return false;
 	}
 
-	const doc = panel.ownerDocument;
+	const doc = svgOriginal.ownerDocument;
 	const button = parent.cloneNode(true) as HTMLElement;
 	button.removeAttribute('id');
 	button.setAttribute(RSS_MARKER_ATTR, MARKER_UPDATE_BUTTON);
@@ -201,9 +224,11 @@ function SpawnUpdateNewsButton(panel: HTMLElement): boolean {
 
 	// Layout right after insertion can differ from the settled one - report
 	// what the button looks like a moment later too.
-	panel.ownerDocument.defaultView?.setTimeout(() => {
-		Debug('button', () => `button 500 ms after spawn: ${DescribePath(button, 4)}`);
-	}, 500);
+	if (DEBUG_LOGS) {
+		doc.defaultView?.setTimeout(() => {
+			Debug('button', () => `button 500 ms after spawn: ${DescribePath(button, 4)}`);
+		}, 500);
+	}
 
 	return true;
 }
@@ -324,7 +349,7 @@ async function SpawnNewsUnsafe(popup: SteamPopup) {
 		return;
 	}
 
-	EnsureUpdateButton(doc, FindWideRightPanel(doc), 'news-spawn');
+	EnsureUpdateButton(doc, 'news-spawn');
 
 	const list = FindNewsList(doc);
 	if (!list) {
@@ -394,26 +419,27 @@ async function SpawnNews(popup: SteamPopup) {
 }
 
 // Full picture of everything the button logic looks at. Logged whenever it
-// changes, so the log shows exactly when panels appear, hide or lose the button.
+// changes, so the log shows exactly when sections appear, hide or lose the button.
 function DescribeInjectionState(doc: Document): string {
-	const panels = Array.from(doc.querySelectorAll<HTMLElement>('div.WideRightPanel'));
-	const chosen = FindWideRightPanel(doc);
+	const containers = Array.from(doc.querySelectorAll<HTMLElement>(UPDATES_CONTAINER_SELECTOR));
+	const chosen = FindUpdatesContainer(doc);
+	const anchor = chosen ? FindButtonAnchor(chosen) : null;
 	const buttons = Array.from(doc.querySelectorAll(UPDATE_BUTTON_SELECTOR));
 	const list = FindNewsList(doc);
 
-	const panelLines = panels.map(
-		(panel, i) =>
-			`  panel[${i}]${panel === chosen ? ' (CHOSEN)' : ''} rendered=${IsRendered(panel)} buttonsInside=${panel.querySelectorAll(UPDATE_BUTTON_SELECTOR).length} :: ${DescribePath(panel, 3)}`,
+	const containerLines = containers.map(
+		(container, i) =>
+			`  section[${i}]${container === chosen ? ' (CHOSEN)' : ''} rendered=${IsRendered(container)} hasList=${container.querySelector('[role="list"]') != null} :: ${DescribePath(container, 3)}`,
 	);
 
-	const buttonLines = buttons.map((button, i) => {
-		const panelIndex = panels.findIndex((panel) => panel.contains(button));
-		return `  button[${i}] rendered=${IsRendered(button)} inPanel=${panelIndex} inList=${button.closest('[role="list"]') != null} :: ${DescribePath(button, 5)}`;
-	});
+	const buttonLines = buttons.map(
+		(button, i) =>
+			`  button[${i}] rendered=${IsRendered(button)} nextToGear=${anchor != null && button.previousElementSibling === anchor.parentElement} inSection=${containers.findIndex((c) => c.contains(button))} :: ${DescribePath(button, 5)}`,
+	);
 
 	return [
-		`panels=${panels.length} chosen=${chosen ? panels.indexOf(chosen) : 'none'} buttons=${buttons.length} newsList=${list ? `found (${list.children.length} children)` : 'none'} render=${currentRenderId} blocks=${doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length}/${renderedBlockCount} spawnInProgress=${spawnInProgress}`,
-		...panelLines,
+		`sections=${containers.length} chosen=${chosen ? containers.indexOf(chosen) : 'none'} gear=${anchor ? 'found' : 'none'} buttons=${buttons.length} newsList=${list ? `found (${list.children.length} children)` : 'none'} render=${currentRenderId} blocks=${doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length}/${renderedBlockCount} spawnInProgress=${spawnInProgress}`,
+		...containerLines,
 		...buttonLines,
 	].join('\n');
 }
@@ -465,7 +491,7 @@ export function EnsureRSSSpawned(source = 'external') {
 		DebugOnChange('check', 'check-skip', 'check running');
 		DebugOnChange('state', 'state', () => `state (${source}):\n${DescribeInjectionState(doc)}`);
 
-		EnsureUpdateButton(doc, FindWideRightPanel(doc), source);
+		EnsureUpdateButton(doc, source);
 
 		// Nothing to spawn into yet - a later mutation will bring the list.
 		const list = FindNewsList(doc);

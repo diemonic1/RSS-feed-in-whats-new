@@ -27,13 +27,6 @@ export function IsRendered(el: Element): boolean {
 	return el.isConnected && el.getClientRects().length > 0;
 }
 
-// Steam can keep a hidden copy of the library (e.g. after a game page was
-// opened) next to the one on screen, so the visible panel wins.
-export function FindWideRightPanel(doc: Document): HTMLElement | null {
-	const panels = Array.from(doc.querySelectorAll<HTMLElement>('div.WideRightPanel'));
-	return panels.find(IsRendered) ?? null;
-}
-
 export function FindNewsList(doc: Document): HTMLElement | null {
 	return doc.getElementById('popup_target')?.querySelector<HTMLElement>('[role="list"]') ?? null;
 }
