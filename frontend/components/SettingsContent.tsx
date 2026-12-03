@@ -11,6 +11,7 @@ interface Option {
 
 const RSS_PRESETS: Option[] = [
 	{ data: 'http://feeds.feedburner.com/ign/games-all', label: 'English (ign) - http://feeds.feedburner.com/ign/games-all' },
+	{ data: 'https://kotaku.com/rss', label: 'English (kotaku) - https://kotaku.com/rss' },
 	{ data: 'https://www.playground.ru/rss/news.xml', label: 'Русский (playground) - https://www.playground.ru/rss/news.xml' },
 	{ data: 'https://rss.stopgame.ru/rss_news.xml', label: 'Русский (stopgame) - https://rss.stopgame.ru/rss_news.xml' },
 	{ data: 'https://www.gamestar.de/news/rss/news.rss', label: 'Deutsch (gamestar) - https://www.gamestar.de/news/rss/news.rss' },

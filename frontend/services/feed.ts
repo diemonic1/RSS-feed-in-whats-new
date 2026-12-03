@@ -24,12 +24,22 @@ const FEED_EMPTY_RETRY_MS = 30 * 1000;
 let feedCache: { key: string; items: NewsItem[]; fetchedAt: number } | null = null;
 let feedCacheGeneration = 0;
 
+// Users often paste a link without its scheme ("kotaku.com/rss"). The backend
+// only accepts absolute http(s) URLs, so such a link would never be fetched.
+function NormalizeSourceUrl(rawUrl: string): string {
+	const url = rawUrl.trim();
+
+	if (url === '' || /^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return url;
+
+	return 'https://' + url.replace(/^\/+/, '');
+}
+
 export function BuildSourceUrlList(): string[] {
 	const settings = getSettings();
 	const primaryUrl = settings.rss_link === 'other' ? settings.custom_rss_link : settings.rss_link;
 	const extraUrls = settings.extra_rss_sources.map((source: RssSourceEntry) => (source.value === 'other' ? source.custom_value : source.value));
 
-	const allUrls = [primaryUrl, ...extraUrls].map((url) => (url ?? '').trim()).filter(Boolean);
+	const allUrls = [primaryUrl, ...extraUrls].map((url) => NormalizeSourceUrl(url ?? '')).filter(Boolean);
 
 	return Array.from(new Set(allUrls));
 }
