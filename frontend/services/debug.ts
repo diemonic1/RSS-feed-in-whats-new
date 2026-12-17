@@ -3,7 +3,8 @@ import { Log } from './backend';
 /**
  * Diagnostic logging switch. When true, the plugin writes very detailed logs
  * (through the Lua backend, see print_log) about everything it injects and
- * why. Set to false to silence them - the logging code stays in place and
+ * why. Set to false to silence them (errors are still logged, see errors.ts) -
+ * the logging code stays in place and
  * costs nothing while disabled, because messages are built lazily.
  */
 export const DEBUG_LOGS = false;
@@ -75,6 +76,42 @@ export function DescribeElement(el: Element | null | undefined): string {
 	const layout = `{connected=${el.isConnected} rects=${rects} box=${Round(box.width)}x${Round(box.height)}@${Round(box.x)},${Round(box.y)}}`;
 
 	return `${el.tagName.toLowerCase()}${id}${classes}${role}${marker} ${layout}`;
+}
+
+/**
+ * Indented outline of the subtree: tags, all classes and identifying
+ * attributes. Leaves out sizes and positions, so it only changes when the
+ * markup does. Lists are not expanded (news cards would drown the rest).
+ * `marks` labels specific elements in the output.
+ */
+export function DescribeTree(root: Element | null | undefined, marks = new Map<Element, string>(), maxDepth = 12, maxLines = 200): string {
+	if (!root) return '  <null>';
+
+	const lines: string[] = [];
+	let skipped = 0;
+
+	const visit = (el: Element, depth: number) => {
+		if (lines.length >= maxLines) {
+			skipped++;
+			return;
+		}
+
+		const attributes = ['id', 'class', 'role', 'aria-label', 'title', 'data-rss-feed-whats-new']
+			.filter((name) => el.getAttribute(name))
+			.map((name) => ` ${name}="${el.getAttribute(name)}"`)
+			.join('');
+		const hidden = el.getClientRects().length === 0 ? ' (not rendered)' : '';
+		const isList = el.getAttribute('role') === 'list';
+		const collapsed = el.children.length > 0 && (isList || depth >= maxDepth || el.tagName.toLowerCase() === 'svg');
+
+		lines.push(`${'  '.repeat(depth + 1)}<${el.tagName.toLowerCase()}${attributes}>${hidden}${collapsed ? ` [${el.children.length} children not shown]` : ''}${marks.has(el) ? `   <=== ${marks.get(el)}` : ''}`);
+
+		if (!collapsed) Array.from(el.children).forEach((child) => visit(child, depth + 1));
+	};
+
+	visit(root, 0);
+	if (skipped > 0) lines.push(`  ... output limit reached, ${skipped} more subtree(s) not shown`);
+	return lines.join('\n');
 }
 
 /** The element and its ancestors (up to `depth`), innermost first. */

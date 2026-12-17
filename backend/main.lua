@@ -18,21 +18,35 @@ local REQUEST_OPTIONS = {
     timeout = 30
 }
 
+-- Written once per url until it works again, so a dead source does not flood
+-- the log on every retry.
+local reported_errors = {} -- [url] = message
+
+local function report_fetch_error(url, message)
+    if reported_errors[url] == message then
+        return
+    end
+
+    reported_errors[url] = message
+    logger:info("[RSS-feed-in-whats-new] ERROR: " .. message)
+end
+
 -- Returns the body only for successful responses, so callers never receive a
 -- block/error page that would later fail XML parsing.
 local function fetch(url)
     local response, err = http.request(url, REQUEST_OPTIONS)
 
     if not response then
-        logger:error("[RSS-feed-in-whats-new] request failed for " .. tostring(url) .. ": " .. tostring(err))
+        report_fetch_error(url, "request failed for " .. tostring(url) .. ": " .. tostring(err))
         return nil
     end
 
     if response.status < 200 or response.status >= 300 then
-        logger:error("[RSS-feed-in-whats-new] request for " .. tostring(url) .. " returned status " .. tostring(response.status))
+        report_fetch_error(url, "request for " .. tostring(url) .. " returned status " .. tostring(response.status))
         return nil
     end
 
+    reported_errors[url] = nil
     return response.body
 end
 
@@ -99,18 +113,13 @@ end
 -- ====== PLUGIN LIFECYCLE ======
 
 local function on_load()
-    logger:info("Comparing millennium version: " .. millennium.cmp_version(millennium.version(), "2.29.3"))
-    logger:info("RSS in whats new plugin loaded with Millennium version " .. millennium.version())
-
     millennium.ready()
 end
 
 local function on_unload()
-    logger:info("Plugin RSS in whats new unloaded")
 end
 
 local function on_frontend_loaded()
-    logger:info("Frontend loaded")
 end
 
 return {

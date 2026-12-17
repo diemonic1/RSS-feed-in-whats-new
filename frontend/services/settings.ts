@@ -1,3 +1,5 @@
+import { ReportError } from './errors';
+
 export interface RssSourceEntry {
 	id: string;
 	value: string;
@@ -71,7 +73,8 @@ function Load(): PluginSettings {
 	try {
 		const stored = localStorage.getItem(STORAGE_KEY);
 		return stored ? Normalize(JSON.parse(stored)) : { ...DEFAULT_SETTINGS };
-	} catch {
+	} catch (error) {
+		ReportError('settings-load', `failed to read the settings, using the defaults: ${error}`);
 		return { ...DEFAULT_SETTINGS };
 	}
 }
@@ -95,8 +98,9 @@ export function updateSettings(patch: Partial<PluginSettings>): PluginSettings {
 
 	try {
 		localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
-	} catch {
-		// Storage unavailable - the change still applies for this session.
+	} catch (error) {
+		// The change still applies for this session.
+		ReportError('settings-save', `failed to save the settings: ${error}`);
 	}
 
 	return current;

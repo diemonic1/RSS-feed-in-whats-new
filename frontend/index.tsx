@@ -1,7 +1,6 @@
 import { definePlugin, IconsModule, Millennium } from '@steambrew/client';
 import { SettingsContent } from './components/SettingsContent';
 import { EnsureRSSSpawned, OnWindowCreated } from './injection/news';
-import { Log } from './services/backend';
 import { reloadSettings } from './services/settings';
 
 let windowHookRegistered = false;
@@ -13,7 +12,6 @@ export default definePlugin(() => {
 	// but re-verify the injected news and button on every call.
 	if (!windowHookRegistered) {
 		windowHookRegistered = true;
-		Log('Plugin loaded');
 		Millennium.AddWindowCreateHook?.(OnWindowCreated);
 	}
 

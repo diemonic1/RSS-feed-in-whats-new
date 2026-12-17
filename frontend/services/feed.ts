@@ -1,4 +1,5 @@
-import { FetchUrl, Log } from './backend';
+import { FetchUrl } from './backend';
+import { ClearError, ReportError } from './errors';
 import { getSettings, RssSourceEntry } from './settings';
 import { DecodeHtmlEntities } from './text';
 import { AsText, XmlToObject, XmlValue } from './xml';
@@ -166,24 +167,26 @@ async function FetchSourceItems(url: string): Promise<NewsItem[]> {
 		const body = await FetchUrl(url);
 
 		if (!body) {
-			Log(`source returned no data, skipping: ${url}`);
+			ReportError(`source:${url}`, `source returned no data, skipping: ${url}`);
 			return [];
 		}
 
 		if (LooksLikeHtmlPage(body)) {
-			Log(`source returned an HTML page instead of a feed, skipping: ${url}`);
+			ReportError(`source:${url}`, `source returned an HTML page instead of a feed, skipping: ${url}`);
 			return [];
 		}
 
 		const items = ExtractRawItems(XmlToObject(body));
 
 		if (items.length === 0) {
-			Log(`source contains no news items, skipping: ${url}`);
+			ReportError(`source:${url}`, `source contains no news items, skipping: ${url}`);
+		} else {
+			ClearError(`source:${url}`);
 		}
 
 		return items.map((item) => ToNewsItem(item, url));
 	} catch (error) {
-		Log(`failed to read source ${url}: ${error}`);
+		ReportError(`source:${url}`, `failed to read source ${url}: ${error}`);
 		return [];
 	}
 }

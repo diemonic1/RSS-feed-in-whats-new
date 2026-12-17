@@ -1,11 +1,22 @@
-import { Log } from '../services/backend';
-import { Debug, DEBUG_LOGS, DebugOnChange, DescribeElement, DescribePath } from '../services/debug';
+import { Debug, DEBUG_LOGS, DebugOnChange, DescribeElement, DescribePath, DescribeTree } from '../services/debug';
+import { ClearError, ReportError, ReportIfPersists } from '../services/errors';
 import { GetFeedItems, GetSourceLabel, InvalidateFeedCache, NewsItem } from '../services/feed';
 import { Localize } from '../services/localization';
 import { getSettings, PluginSettings, reloadSettings } from '../services/settings';
 import { RenderTitleHtml } from '../services/text';
 import { StartAutoScroll } from './autoscroll';
-import { FindNewsList, GetPopupDocument, IsRendered, MAIN_WINDOW_NAME, SteamPopup, WaitForElement } from './dom';
+import {
+	FindNewsList,
+	FindVisibleLibraryHome,
+	FindVisibleSection,
+	FindWhatsNewSections,
+	GetPopupDocument,
+	IsRendered,
+	MAIN_WINDOW_NAME,
+	SteamPopup,
+	WaitForElement,
+	WhatsNewSection,
+} from './dom';
 import { UPDATE_ICON_PATH, UPDATE_ICON_VIEWBOX } from './icons';
 
 const TITLE_MAX_LINES = 4;
@@ -45,6 +56,9 @@ let renderCounter = 0;
 
 let spawnInProgress = false;
 let respawnRequested = false;
+
+// Why the last news render produced nothing; goes into the error log.
+let lastSpawnFailure = 'the feeds are still loading';
 
 // ===== Helpers =====
 function IsInjectedNode(el: Element): boolean {
@@ -101,40 +115,8 @@ function FitTextElement(el: HTMLElement, maxLines: number) {
 // whenever the gear was not rendered yet, that picked another icon - e.g. the
 // "+" of "Add new section" - and the button ended up there (cloned together
 // with that button's caption), while the check still considered it in place.
-// Now both the placement and the check are tied to the gear itself.
-const UPDATES_CONTAINER_SELECTOR = '[class*="UpdatesContainer"]';
-
-// The "What's New" section on screen: Steam can keep hidden copies of the
-// library (e.g. after a game page), so only a rendered one that actually
-// holds the news list counts.
-function FindUpdatesContainer(doc: Document): HTMLElement | null {
-	const containers = Array.from(doc.querySelectorAll<HTMLElement>(UPDATES_CONTAINER_SELECTOR));
-	return containers.find((container) => IsRendered(container) && container.querySelector('[role="list"]') != null) ?? null;
-}
-
-function GetAnchorRejection(svg: SVGElement, list: Element): string | null {
-	if (svg.closest(`[${RSS_MARKER_ATTR}]`) != null) return 'inside a plugin element';
-	if (list.contains(svg)) return 'inside the news list';
-	if (!(svg.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING)) return 'after the news list (not in the header)';
-	return null;
-}
-
-// The gear: the first Steam svg of the section header, i.e. inside the
-// section but before the news list.
-function FindButtonAnchor(container: HTMLElement): SVGElement | null {
-	const list = container.querySelector('[role="list"]');
-	if (!list) return null;
-
-	const svgs = Array.from(container.querySelectorAll<SVGElement>('svg'));
-	const anchor = svgs.find((svg) => GetAnchorRejection(svg, list) == null) ?? null;
-
-	DebugOnChange('button', 'anchor-search', () => {
-		const lines = svgs.map((svg, i) => `  svg[${i}] ${GetAnchorRejection(svg, list) ?? 'OK'} :: ${DescribePath(svg, 3)}`);
-		return `anchor search: ${svgs.length} svg(s), chosen=${anchor ? svgs.indexOf(anchor) : 'none'}\n${lines.join('\n')}`;
-	});
-
-	return anchor;
-}
+// Now both the placement and the check are tied to the gear itself (see
+// FindVisibleSection for how the section and its gear are recognised).
 
 // Exactly one button, placed immediately after the gear's wrapper. Anything
 // else (no button, duplicates, a button anywhere else) means "not in place".
@@ -148,24 +130,49 @@ function GetButtonProblem(doc: Document, anchor: SVGElement): string | null {
 	return null;
 }
 
-function EnsureUpdateButton(doc: Document, source: string) {
-	const container = FindUpdatesContainer(doc);
-	const anchor = container ? FindButtonAnchor(container) : null;
+// Where the button is about to go. The position is relative - it follows from
+// the gear svg, not from a class name - so every step of that rule is spelled
+// out and marked in the section's markup.
+function DescribePlacement({ root, gear: anchor }: WhatsNewSection): string {
+	const wrapper = anchor.parentElement;
+	const row = wrapper?.parentElement ?? null;
 
-	if (!container || !anchor) {
+	const marks = new Map<Element, string>([[anchor, 'GEAR']]);
+	if (row) marks.set(row, 'ROW: the button becomes a child of this element (gets display:flex)');
+	if (wrapper) marks.set(wrapper, 'WRAPPER: parent of the gear, gets cloned; THE BUTTON GOES RIGHT AFTER IT');
+
+	const children = row ? Array.from(row.children).map((child, i) => `    child[${i}]${child === wrapper ? ' (WRAPPER, button goes after it)' : ''} ${DescribeElement(child)}`) : [];
+
+	return [
+		'placement plan: section -> gear -> its parent -> insert after it',
+		`  gear:    ${DescribeElement(anchor)}`,
+		`  wrapper: ${DescribeElement(wrapper)} (${wrapper?.children.length ?? 0} children; the clone drops only the first one)`,
+		`  row:     ${DescribeElement(row)}, children:`,
+		...children,
+		'  section markup:',
+		DescribeTree(root, marks),
+	].join('\n');
+}
+
+function EnsureUpdateButton(doc: Document, source: string) {
+	const section = FindVisibleSection(doc);
+
+	if (!section) {
 		// Nothing to anchor to yet; a later check retries. Buttons outside
 		// any What's New section are misplaced for sure - drop them.
+		const sections = FindWhatsNewSections(doc);
 		doc.querySelectorAll(UPDATE_BUTTON_SELECTOR).forEach((el) => {
-			if (el.closest(UPDATES_CONTAINER_SELECTOR) == null) {
+			if (!sections.some(({ root }) => root.contains(el))) {
 				Debug('button', () => `removing button outside the What's New section: ${DescribePath(el)}`);
 				el.remove();
 			}
 		});
 
-		DebugOnChange('button', 'button-problem', () => `button state (${source}): ${container ? 'gear icon not found yet' : "no visible What's New section"}`);
+		DebugOnChange('button', 'button-problem', () => `button state (${source}): no visible What's New section`);
 		return;
 	}
 
+	const anchor = section.gear;
 	const problem = GetButtonProblem(doc, anchor);
 
 	DebugOnChange('button', 'button-problem', () => `button state (${source}): ${problem ?? 'OK - next to the gear'}`);
@@ -181,7 +188,9 @@ function EnsureUpdateButton(doc: Document, source: string) {
 		el.remove();
 	});
 
+	Debug('button', () => DescribePlacement(section));
 	SpawnUpdateNewsButton(anchor);
+	Debug('button', () => `section markup after the insertion:\n${DescribeTree(section.root)}`);
 }
 
 function SpawnUpdateNewsButton(svgOriginal: SVGElement): boolean {
@@ -353,7 +362,8 @@ async function SpawnNewsUnsafe(popup: SteamPopup) {
 
 	const list = FindNewsList(doc);
 	if (!list) {
-		Debug('news', 'spawn aborted: news list not found');
+		lastSpawnFailure = 'news list not found';
+		Debug('news', `spawn aborted: ${lastSpawnFailure}`);
 		return;
 	}
 
@@ -365,6 +375,7 @@ async function SpawnNewsUnsafe(popup: SteamPopup) {
 	// copies, so the template is always a genuine Steam block.
 	const template = Array.from(list.children).find((child) => !IsInjectedNode(child));
 	if (!template) {
+		lastSpawnFailure = `no Steam news card to copy the look from (${list.children.length} cards in the list)`;
 		Debug('news', () => `spawn aborted: no Steam card to clone in ${DescribeElement(list)} (${list.children.length} children)`);
 		return;
 	}
@@ -378,7 +389,8 @@ async function SpawnNewsUnsafe(popup: SteamPopup) {
 		.filter((block): block is HTMLElement => block != null);
 
 	if (blocks.length === 0) {
-		Debug('news', 'spawn aborted: no blocks could be built');
+		lastSpawnFailure = items.length === 0 ? 'no source returned any news' : `none of the ${items.length} news items could be turned into a card`;
+		Debug('news', `spawn aborted: ${lastSpawnFailure}`);
 		return;
 	}
 
@@ -388,6 +400,7 @@ async function SpawnNewsUnsafe(popup: SteamPopup) {
 	renderedBlockCount = blocks.length;
 
 	InsertBlocks(list, blocks, settings);
+	lastSpawnFailure = 'the news were inserted, but Steam removed them';
 
 	Debug('news', () => `render ${renderId}: inserted ${blocks.length} block(s) into ${DescribePath(list, 3)}`);
 }
@@ -405,8 +418,10 @@ async function SpawnNews(popup: SteamPopup) {
 
 	try {
 		await SpawnNewsUnsafe(popup);
+		ClearError('spawn');
 	} catch (error) {
-		Log(`failed to spawn news: ${error}`);
+		lastSpawnFailure = String(error);
+		ReportError('spawn', `failed to show the news: ${error}`);
 	} finally {
 		spawnInProgress = false;
 	}
@@ -421,25 +436,24 @@ async function SpawnNews(popup: SteamPopup) {
 // Full picture of everything the button logic looks at. Logged whenever it
 // changes, so the log shows exactly when sections appear, hide or lose the button.
 function DescribeInjectionState(doc: Document): string {
-	const containers = Array.from(doc.querySelectorAll<HTMLElement>(UPDATES_CONTAINER_SELECTOR));
-	const chosen = FindUpdatesContainer(doc);
-	const anchor = chosen ? FindButtonAnchor(chosen) : null;
+	const sections = FindWhatsNewSections(doc);
+	const chosen = sections.findIndex(({ root }) => IsRendered(root));
+	const anchor = sections[chosen]?.gear ?? null;
 	const buttons = Array.from(doc.querySelectorAll(UPDATE_BUTTON_SELECTOR));
 	const list = FindNewsList(doc);
 
-	const containerLines = containers.map(
-		(container, i) =>
-			`  section[${i}]${container === chosen ? ' (CHOSEN)' : ''} rendered=${IsRendered(container)} hasList=${container.querySelector('[role="list"]') != null} :: ${DescribePath(container, 3)}`,
+	const sectionLines = sections.map(
+		({ root }, i) => `  section[${i}]${i === chosen ? ' (CHOSEN)' : ''} rendered=${IsRendered(root)} :: ${DescribePath(root, 3)}`,
 	);
 
 	const buttonLines = buttons.map(
 		(button, i) =>
-			`  button[${i}] rendered=${IsRendered(button)} nextToGear=${anchor != null && button.previousElementSibling === anchor.parentElement} inSection=${containers.findIndex((c) => c.contains(button))} :: ${DescribePath(button, 5)}`,
+			`  button[${i}] rendered=${IsRendered(button)} nextToGear=${anchor != null && button.previousElementSibling === anchor.parentElement} inSection=${sections.findIndex(({ root }) => root.contains(button))} :: ${DescribePath(button, 5)}`,
 	);
 
 	return [
-		`sections=${containers.length} chosen=${chosen ? containers.indexOf(chosen) : 'none'} gear=${anchor ? 'found' : 'none'} buttons=${buttons.length} newsList=${list ? `found (${list.children.length} children)` : 'none'} render=${currentRenderId} blocks=${doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length}/${renderedBlockCount} spawnInProgress=${spawnInProgress}`,
-		...containerLines,
+		`sections=${sections.length} chosen=${chosen} buttons=${buttons.length} newsList=${list ? `found (${list.children.length} children)` : 'none'} render=${currentRenderId} blocks=${doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length}/${renderedBlockCount} spawnInProgress=${spawnInProgress}`,
+		...sectionLines,
 		...buttonLines,
 	].join('\n');
 }
@@ -457,6 +471,64 @@ function IsNewsSpawned(doc: Document, list: HTMLElement): boolean {
 	}
 
 	return blocksInList === renderedBlockCount && doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length === blocksInList;
+}
+
+// ===== Hiding the section =====
+const HIDDEN_ATTR = 'data-rss-feed-whats-new-hidden';
+
+// Applied on every check: Steam may render a new copy of the section, and the
+// setting can be switched at any moment.
+function ApplySectionVisibility(doc: Document, hide: boolean) {
+	if (!hide) {
+		doc.querySelectorAll<HTMLElement>(`[${HIDDEN_ATTR}]`).forEach((el) => {
+			el.style.removeProperty('display');
+			el.removeAttribute(HIDDEN_ATTR);
+		});
+		return;
+	}
+
+	FindWhatsNewSections(doc).forEach(({ root }) => {
+		root.style.setProperty('display', 'none', 'important');
+		root.setAttribute(HIDDEN_ATTR, '');
+	});
+}
+
+// ===== Error checks =====
+const LAYOUT_ERROR_DELAY_MS = 15000;
+// Longer than the backend's request timeout: slow feeds are not a failure yet.
+const NEWS_ERROR_DELAY_MS = 60000;
+
+// Verifies the result rather than the steps: if the library is on screen but
+// something of ours is still missing after a while, the log gets the reason
+// and, for layout problems, the markup needed to fix the lookup.
+function ReportMissingParts(doc: Document) {
+	const section = FindVisibleSection(doc);
+	const home = section ? null : FindVisibleLibraryHome(doc);
+
+	ReportIfPersists(
+		'section',
+		home != null,
+		LAYOUT_ERROR_DELAY_MS,
+		() =>
+			`the library is open, but its What's New section (a [role="list"] with svg.SVGIcon_Settings before it) was not found, so there is no place for the news and the update button. Steam may have changed its layout. Library markup:\n${DescribeTree(home)}`,
+	);
+
+	const button = doc.querySelector(UPDATE_BUTTON_SELECTOR);
+	const buttonProblem = section ? (GetButtonProblem(doc, section.gear) ?? (button && !IsRendered(button) ? 'the button is in place, but not visible' : null)) : null;
+
+	ReportIfPersists(
+		'button',
+		buttonProblem != null,
+		LAYOUT_ERROR_DELAY_MS,
+		() => `the update button is not shown: ${buttonProblem}. Section markup:\n${DescribeTree(section?.root)}`,
+	);
+
+	ReportIfPersists(
+		'news',
+		section != null && getSettings().newsCount > 0 && !IsNewsSpawned(doc, section.list),
+		NEWS_ERROR_DELAY_MS,
+		() => `the news are not shown: ${lastSpawnFailure}`,
+	);
 }
 
 /**
@@ -477,14 +549,17 @@ export function EnsureRSSSpawned(source = 'external') {
 			return;
 		}
 
-		if (getSettings().disable_news_section) {
-			DebugOnChange('check', 'check-skip', `check skipped (${source}): news section disabled in settings`);
-			return;
-		}
-
 		const doc = GetPopupDocument(mainPopup);
 		if (!doc) {
 			DebugOnChange('check', 'check-skip', `check skipped (${source}): main window document unavailable (closed?)`);
+			return;
+		}
+
+		const hidden = getSettings().disable_news_section;
+		ApplySectionVisibility(doc, hidden);
+
+		if (hidden) {
+			DebugOnChange('check', 'check-skip', `check skipped (${source}): news section disabled in settings`);
 			return;
 		}
 
@@ -495,14 +570,16 @@ export function EnsureRSSSpawned(source = 'external') {
 
 		// Nothing to spawn into yet - a later mutation will bring the list.
 		const list = FindNewsList(doc);
-		if (!list) return;
 
-		if (!spawnInProgress && !IsNewsSpawned(doc, list)) {
+		if (list && !spawnInProgress && !IsNewsSpawned(doc, list)) {
 			Debug('news', () => `news not in place (${source}): render=${currentRenderId} expected=${renderedBlockCount} found=${doc.querySelectorAll(NEWS_BLOCK_SELECTOR).length}`);
 			SpawnNews(mainPopup);
 		}
+
+		ReportMissingParts(doc);
+		ClearError('check');
 	} catch (error) {
-		Log(`spawn check failed: ${error}`);
+		ReportError('check', `spawn check failed: ${error}`);
 	}
 }
 
@@ -560,6 +637,8 @@ function ContainsSelector(node: Node, selector: string): boolean {
 	return node instanceof Element && (node.matches(selector) || node.querySelector(selector) != null);
 }
 
+const LIBRARY_PANEL_SELECTOR = '[class*="RightPanel"]';
+
 // Reports every DOM change that adds or removes the button or a library
 // panel, together with the node that was changed - this is what tells whether
 // Steam (and which part of it) removes the button.
@@ -569,7 +648,7 @@ function LogRelevantMutations(mutations: MutationRecord[]) {
 			if (ContainsSelector(node, UPDATE_BUTTON_SELECTOR)) {
 				Debug('mutation', () => `BUTTON REMOVED: removed node ${DescribeElement(node as Element)} from parent ${DescribePath(mutation.target as Element, 6)}`);
 			}
-			if (ContainsSelector(node, 'div.WideRightPanel')) {
+			if (ContainsSelector(node, LIBRARY_PANEL_SELECTOR)) {
 				Debug('mutation', () => `panel removed: node ${DescribeElement(node as Element)} from ${DescribePath(mutation.target as Element, 4)}`);
 			}
 		});
@@ -578,7 +657,7 @@ function LogRelevantMutations(mutations: MutationRecord[]) {
 			if (ContainsSelector(node, UPDATE_BUTTON_SELECTOR)) {
 				Debug('mutation', () => `button added: node ${DescribeElement(node as Element)} into ${DescribePath(mutation.target as Element, 4)}`);
 			}
-			if (ContainsSelector(node, 'div.WideRightPanel')) {
+			if (ContainsSelector(node, LIBRARY_PANEL_SELECTOR)) {
 				Debug('mutation', () => `panel added: node ${DescribeElement(node as Element)} into ${DescribePath(mutation.target as Element, 4)}`);
 			}
 		});
@@ -628,22 +707,17 @@ export async function OnWindowCreated(context: object) {
 	mainPopup = popup;
 	const doc = popup.m_popup.document;
 
-	if (getSettings().disable_news_section) {
-		Debug('window', 'news section disabled - removing the What\'s New container');
-		const updatesContainer = await WaitForElement('[class*="UpdatesContainer"]', doc);
-		updatesContainer?.remove();
-		return;
-	}
+	// Only the window's root is awaited, not the library: its panel classes
+	// depend on the window width, and the library may be opened much later. The
+	// checks started below pick the section up whenever it appears.
+	const timeout = popup.m_popup.setTimeout(() => {
+		ReportError('window', 'the main Steam window has no #popup_target element, the plugin could not start');
+	}, LAYOUT_ERROR_DELAY_MS);
 
-	Debug('window', 'main window: waiting for div.WideRightPanel');
-	const panel = await WaitForElement('div.WideRightPanel', doc);
+	const root = await WaitForElement('#popup_target', doc);
+	if (!root) return;
 
-	if (!panel) {
-		Debug('window', 'main window: div.WideRightPanel never appeared');
-		return;
-	}
-
-	Debug('window', () => `main window: panel found ${DescribePath(panel, 3)}`);
+	popup.m_popup.clearTimeout(timeout);
 
 	AttachNewsObserver(popup);
 	EnsureRSSSpawned('main-window-ready');
